@@ -45,9 +45,11 @@ void GerstnerWavesWorld_float(
         finalOffset.z += dir.y * (amplitude * valCos);
 
         float wa = k * amplitude;
-        derivatives.x += dir.x * wa * valSin;
-        derivatives.z += dir.y * wa * valSin;
-        derivatives.y += wa * valCos;
+        // Slope of height (A*sin f) is A*k*cos f; horizontal drift (A*cos f) squeezes the
+        // vertical term by A*k*sin f. Dir components sum to 1, so the latter collapses.
+        derivatives.x += dir.x * wa * valCos;
+        derivatives.z += dir.y * wa * valCos;
+        derivatives.y += wa * valSin;
 
         // Next octave
         currentWavelength *= 0.618;
@@ -134,9 +136,9 @@ void GerstnerWavesUV_float(
         finalOffset += bitangWS * (dir.y * amplitude * valCos);
 
         float wa = k * amplitude;
-        derivatives.x += dir.x * wa * valSin;
-        derivatives.z += dir.y * wa * valSin;
-        derivatives.y += wa * valCos;
+        derivatives.x += dir.x * wa * valCos;
+        derivatives.z += dir.y * wa * valCos;
+        derivatives.y += wa * valSin;
 
         // Next octave
         currentWavelength *= 0.618;
