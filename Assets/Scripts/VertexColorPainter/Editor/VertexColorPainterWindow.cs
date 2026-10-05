@@ -14,6 +14,15 @@ namespace RiverTools
             GetWindow<VertexColorPainterWindow>("Vertex Painter");
         }
 
+        /// <summary>Re-evaluates the selection in every open painter window (e.g. after Reset Mesh).</summary>
+        public static void RefreshOpenWindows()
+        {
+            foreach (var window in Resources.FindObjectsOfTypeAll<VertexColorPainterWindow>())
+            {
+                window.OnSelectionChanged();
+            }
+        }
+
         private enum PaintTool
         {
             Select,
@@ -42,6 +51,15 @@ namespace RiverTools
         private bool m_HasHit = false;
 
         private Tool m_LastActiveTool = Tool.Move;
+
+        // Geometry is cached per mesh (it doesn't change while painting), and the colour / UV2
+        // buffers are reused, so painting doesn't allocate per mouse event.
+        private Mesh m_CachedMesh;
+        private Vector3[] m_CachedVertices;
+        private int[] m_CachedTriangles;
+        private readonly List<Color> m_ColorBuffer = new List<Color>();
+        private readonly List<Vector4> m_UVBuffer = new List<Vector4>();
+        private double m_LastPaintTime;
 
         // UI Panels
         private VisualElement m_NoSelectionPanel;
@@ -73,12 +91,20 @@ namespace RiverTools
         {
             SceneView.duringSceneGui += OnSceneGUI;
             Selection.selectionChanged += OnSelectionChanged;
+            Undo.undoRedoPerformed += OnSelectionChanged;
+        }
+
+        // The painter component can vanish without the selection changing (Reset Mesh, Undo, manual remove).
+        private void OnHierarchyChange()
+        {
+            OnSelectionChanged();
         }
 
         private void OnDisable()
         {
             SceneView.duringSceneGui -= OnSceneGUI;
             Selection.selectionChanged -= OnSelectionChanged;
+            Undo.undoRedoPerformed -= OnSelectionChanged;
 
             if (m_ActiveTool != PaintTool.Select)
             {
@@ -342,10 +368,16 @@ namespace RiverTools
             MeshFilter filter = selected.GetComponent<MeshFilter>();
             if (filter == null) return;
 
-            Undo.AddComponent<VertexColorPainter>(selected);
-            m_ActivePainter = selected.GetComponent<VertexColorPainter>();
+            // One undo step for adding the painter and swapping the mesh
+            Undo.IncrementCurrentGroup();
+            Undo.SetCurrentGroupName("Init Vertex Painter");
+            int undoGroup = Undo.GetCurrentGroup();
+
+            m_ActivePainter = Undo.AddComponent<VertexColorPainter>(selected);
             m_ActivePainter.Initialize(filter.sharedMesh);
-            
+
+            Undo.CollapseUndoOperations(undoGroup);
+
             SetActiveTool(PaintTool.Paint);
             OnSelectionChanged();
         }
@@ -356,6 +388,7 @@ namespace RiverTools
             if (selected == null)
             {
                 m_ActivePainter = null;
+                ReleasePaintTool();
                 SetPanelVisibility(showNoSelection: true, showInit: false, showBrush: false);
                 return;
             }
@@ -364,6 +397,7 @@ namespace RiverTools
             if (filter == null)
             {
                 m_ActivePainter = null;
+                ReleasePaintTool();
                 SetPanelVisibility(showNoSelection: true, showInit: false, showBrush: false);
                 return;
             }
@@ -371,11 +405,21 @@ namespace RiverTools
             m_ActivePainter = selected.GetComponent<VertexColorPainter>();
             if (m_ActivePainter == null)
             {
+                ReleasePaintTool();
                 SetPanelVisibility(showNoSelection: false, showInit: true, showBrush: false);
             }
             else
             {
                 SetPanelVisibility(showNoSelection: false, showInit: false, showBrush: true);
+            }
+        }
+
+        // With nothing to paint, give the transform tools back instead of leaving Tool.None active.
+        private void ReleasePaintTool()
+        {
+            if (m_ActiveTool != PaintTool.Select)
+            {
+                SetActiveTool(PaintTool.Select);
             }
         }
 
@@ -402,10 +446,11 @@ namespace RiverTools
                 return;
             }
 
-            // Check navigation
+            // Check navigation: hide the brush and leave the event to the scene view
             bool isNavigating = current.alt || current.button == 1 || current.button == 2;
             if (isNavigating)
             {
+                m_HasHit = false;
                 return;
             }
 
@@ -413,62 +458,106 @@ namespace RiverTools
             Mesh copyMesh = m_ActivePainter.CopyMesh;
             if (copyMesh == null) return;
 
+            // Ask for mouse-move events so the brush follows the cursor without a constant repaint.
+            sceneView.wantsMouseMove = true;
+
             int controlID = GUIUtility.GetControlID(FocusType.Passive);
-            HandleUtility.AddDefaultControl(controlID);
-
-            Ray worldRay = HandleUtility.GUIPointToWorldRay(current.mousePosition);
-            Vector3 localOrigin = targetTransform.InverseTransformPoint(worldRay.origin);
-            Vector3 localDirection = targetTransform.InverseTransformDirection(worldRay.direction).normalized;
-            Ray localRay = new Ray(localOrigin, localDirection);
-
-            m_HasHit = RaycastMesh(localRay, copyMesh, out Vector3 localHitPoint, out Vector3 localHitNormal, out float hitDistance);
-
-            if (m_HasHit)
+            if (current.type == EventType.Layout)
             {
-                m_HitPointWorld = targetTransform.TransformPoint(localHitPoint);
-                m_HitNormalWorld = targetTransform.TransformDirection(localHitNormal).normalized;
+                HandleUtility.AddDefaultControl(controlID);
+            }
 
+            bool isMouseEvent = current.type == EventType.MouseMove
+                             || current.type == EventType.MouseDrag
+                             || current.type == EventType.MouseDown;
+
+            if (isMouseEvent)
+            {
+                RefreshMeshCache(copyMesh);
+
+                Ray worldRay = HandleUtility.GUIPointToWorldRay(current.mousePosition);
+                Vector3 localOrigin = targetTransform.InverseTransformPoint(worldRay.origin);
+                Vector3 localDirection = targetTransform.InverseTransformDirection(worldRay.direction).normalized;
+                Ray localRay = new Ray(localOrigin, localDirection);
+
+                m_HasHit = RaycastMesh(localRay, copyMesh, m_CachedVertices, m_CachedTriangles,
+                                       out Vector3 localHitPoint, out Vector3 localHitNormal, out float hitDistance);
+
+                if (m_HasHit)
+                {
+                    m_HitPointWorld = targetTransform.TransformPoint(localHitPoint);
+                    m_HitNormalWorld = targetTransform.TransformDirection(localHitNormal).normalized;
+
+                    if ((current.type == EventType.MouseDown || current.type == EventType.MouseDrag) && current.button == 0)
+                    {
+                        bool strokeStart = current.type == EventType.MouseDown;
+
+                        // Real time since the last paint event, so strength doesn't depend on the event rate.
+                        // The first event of a stroke counts as one frame so a plain click still paints.
+                        double now = EditorApplication.timeSinceStartup;
+                        float deltaTime = strokeStart ? 0.016f : Mathf.Clamp((float)(now - m_LastPaintTime), 0f, 0.1f);
+                        m_LastPaintTime = now;
+
+                        PaintMesh(m_HitPointWorld, targetTransform, copyMesh, strokeStart, deltaTime);
+                        current.Use();
+                    }
+                }
+
+                // Redraw only when the cursor moved or painted, so the brush follows the mouse
+                sceneView.Repaint();
+            }
+
+            if (current.type == EventType.Repaint && m_HasHit)
+            {
                 Handles.color = m_ActiveTool == PaintTool.Erase ? Color.blue : m_BrushColor;
                 Handles.DrawWireDisc(m_HitPointWorld, m_HitNormalWorld, m_BrushSize);
-
-                if ((current.type == EventType.MouseDown || current.type == EventType.MouseDrag) && current.button == 0)
-                {
-                    PaintMesh(m_HitPointWorld, targetTransform, copyMesh);
-                    current.Use();
-                }
             }
-
-            sceneView.Repaint();
         }
 
-        private void PaintMesh(Vector3 hitPointWorld, Transform targetTransform, Mesh mesh)
+        private void RefreshMeshCache(Mesh mesh)
         {
-            Undo.RegisterCompleteObjectUndo(mesh, "Paint Vertex Colors and UV2");
-
-            Vector3[] vertices = mesh.vertices;
-            Color[] colors = mesh.colors;
-
-            if (colors == null || colors.Length != vertices.Length)
+            if (m_CachedMesh != mesh || m_CachedVertices == null || m_CachedVertices.Length != mesh.vertexCount)
             {
-                colors = new Color[vertices.Length];
-                for (int i = 0; i < colors.Length; i++) colors[i] = new Color(0, 0, 0, 0);
+                m_CachedMesh = mesh;
+                m_CachedVertices = mesh.vertices;
+                m_CachedTriangles = mesh.triangles;
+            }
+        }
+
+        private void PaintMesh(Vector3 hitPointWorld, Transform targetTransform, Mesh mesh, bool strokeStart, float deltaTime)
+        {
+            // One undo step per stroke: snapshot the mesh once on mouse down, not on every drag event.
+            if (strokeStart)
+            {
+                Undo.IncrementCurrentGroup();
+                Undo.RegisterCompleteObjectUndo(mesh, "Paint Vertex Colors and UV2");
             }
 
-            List<Vector4> uv2 = new List<Vector4>();
-            mesh.GetUVs(1, uv2);
-            if (uv2 == null || uv2.Count != vertices.Length)
+            Vector3[] vertices = m_CachedVertices;
+            int vertexCount = vertices.Length;
+
+            // Missing or mismatched data falls back to the same defaults the painter initialises with.
+            mesh.GetColors(m_ColorBuffer);
+            if (m_ColorBuffer.Count != vertexCount)
             {
-                uv2 = new List<Vector4>(vertices.Length);
-                for (int i = 0; i < vertices.Length; i++) uv2.Add(new Vector4(1f, 1f, 1f, 1f));
+                m_ColorBuffer.Clear();
+                for (int i = 0; i < vertexCount; i++) m_ColorBuffer.Add(VertexColorPainter.DefaultVertexColor);
             }
 
-            float deltaTime = 0.016f;
+            mesh.GetUVs(1, m_UVBuffer);
+            if (m_UVBuffer.Count != vertexCount)
+            {
+                m_UVBuffer.Clear();
+                for (int i = 0; i < vertexCount; i++) m_UVBuffer.Add(VertexColorPainter.DefaultUV2);
+            }
+
             float opacityStep = m_BrushStrength * deltaTime * 10f;
             bool isDirty = false;
+            Matrix4x4 localToWorld = targetTransform.localToWorldMatrix;
 
-            for (int i = 0; i < vertices.Length; i++)
+            for (int i = 0; i < vertexCount; i++)
             {
-                Vector3 vertexWorld = targetTransform.TransformPoint(vertices[i]);
+                Vector3 vertexWorld = localToWorld.MultiplyPoint3x4(vertices[i]);
                 float dist = Vector3.Distance(vertexWorld, hitPointWorld);
 
                 if (dist <= m_BrushSize)
@@ -480,10 +569,10 @@ namespace RiverTools
                     }
 
                     float stepStrength = opacityStep * factor;
-                    
+
                     if (m_ActiveTool == PaintTool.Paint && m_ActiveSubTool == PaintSubTool.ColorAndAlpha)
                     {
-                        Color oldColor = colors[i];
+                        Color oldColor = m_ColorBuffer[i];
                         float newAlpha = Mathf.Lerp(oldColor.a, 0.0f, stepStrength);
                         float newR = oldColor.r * (1.0f - stepStrength) + m_BrushColor.r * stepStrength;
                         float newG = oldColor.g * (1.0f - stepStrength) + m_BrushColor.g * stepStrength;
@@ -491,13 +580,13 @@ namespace RiverTools
                         Color targetColor = new Color(newR, newG, newB, newAlpha);
                         if (oldColor != targetColor)
                         {
-                            colors[i] = targetColor;
+                            m_ColorBuffer[i] = targetColor;
                             isDirty = true;
                         }
                     }
                     else if (m_ActiveTool == PaintTool.Erase)
                     {
-                        Color oldColor = colors[i];
+                        Color oldColor = m_ColorBuffer[i];
                         float newAlpha = Mathf.Lerp(oldColor.a, 1.0f, stepStrength);
                         float newR = oldColor.r * (1.0f - stepStrength);
                         float newG = oldColor.g * (1.0f - stepStrength);
@@ -505,12 +594,12 @@ namespace RiverTools
                         Color targetColor = new Color(newR, newG, newB, newAlpha);
                         if (oldColor != targetColor)
                         {
-                            colors[i] = targetColor;
+                            m_ColorBuffer[i] = targetColor;
                             isDirty = true;
                         }
                     }
 
-                    Vector4 oldUV = uv2[i];
+                    Vector4 oldUV = m_UVBuffer[i];
                     float newW = oldUV.w;
 
                     if (m_ActiveTool == PaintTool.Paint)
@@ -531,89 +620,86 @@ namespace RiverTools
 
                     if (newW != oldUV.w)
                     {
-                        uv2[i] = new Vector4(oldUV.x, oldUV.y, oldUV.z, newW);
+                        m_UVBuffer[i] = new Vector4(oldUV.x, oldUV.y, oldUV.z, newW);
                         isDirty = true;
                     }
-                  }
-              }
+                }
+            }
 
-              if (isDirty)
-              {
-                  mesh.colors = colors;
-                  mesh.SetUVs(1, uv2);
-                  mesh.UploadMeshData(false);
-              }
-          }
+            if (isDirty)
+            {
+                mesh.SetColors(m_ColorBuffer);
+                mesh.SetUVs(1, m_UVBuffer);
+                mesh.UploadMeshData(false);
+            }
+        }
 
-          private static bool RaycastMesh(Ray localRay, Mesh mesh, out Vector3 localHitPoint, out Vector3 localHitNormal, out float hitDistance)
-          {
-              localHitPoint = Vector3.zero;
-              localHitNormal = Vector3.up;
-              hitDistance = float.MaxValue;
-              bool hasHit = false;
+        private static bool RaycastMesh(Ray localRay, Mesh mesh, Vector3[] vertices, int[] triangles,
+                                        out Vector3 localHitPoint, out Vector3 localHitNormal, out float hitDistance)
+        {
+            localHitPoint = Vector3.zero;
+            localHitNormal = Vector3.up;
+            hitDistance = float.MaxValue;
+            bool hasHit = false;
 
-              if (!mesh.bounds.IntersectRay(localRay, out float boundsDistance))
-                  return false;
+            if (!mesh.bounds.IntersectRay(localRay, out float boundsDistance))
+                return false;
 
-              Vector3[] vertices = mesh.vertices;
-              int[] triangles = mesh.triangles;
+            for (int i = 0; i < triangles.Length; i += 3)
+            {
+                Vector3 v0 = vertices[triangles[i]];
+                Vector3 v1 = vertices[triangles[i + 1]];
+                Vector3 v2 = vertices[triangles[i + 2]];
 
-              for (int i = 0; i < triangles.Length; i += 3)
-              {
-                  Vector3 v0 = vertices[triangles[i]];
-                  Vector3 v1 = vertices[triangles[i + 1]];
-                  Vector3 v2 = vertices[triangles[i + 2]];
+                if (RayTriangleIntersection(localRay, v0, v1, v2, out float t, out Vector3 normal))
+                {
+                    if (t < hitDistance)
+                    {
+                        hitDistance = t;
+                        localHitPoint = localRay.GetPoint(t);
+                        localHitNormal = normal;
+                        hasHit = true;
+                    }
+                }
+            }
 
-                  if (RayTriangleIntersection(localRay, v0, v1, v2, out float t, out Vector3 normal))
-                  {
-                      if (t < hitDistance)
-                      {
-                          hitDistance = t;
-                          localHitPoint = localRay.GetPoint(t);
-                          localHitNormal = normal;
-                          hasHit = true;
-                      }
-                  }
-              }
+            return hasHit;
+        }
 
-              return hasHit;
-          }
+        private static bool RayTriangleIntersection(Ray ray, Vector3 v0, Vector3 v1, Vector3 v2, out float t, out Vector3 normal)
+        {
+            t = 0;
+            normal = Vector3.zero;
 
-          private static bool RayTriangleIntersection(Ray ray, Vector3 v0, Vector3 v1, Vector3 v2, out float t, out Vector3 normal)
-          {
-              t = 0;
-              normal = Vector3.zero;
+            Vector3 edge1 = v1 - v0;
+            Vector3 edge2 = v2 - v0;
+            Vector3 h = Vector3.Cross(ray.direction, edge2);
+            float a = Vector3.Dot(edge1, h);
 
-              Vector3 edge1 = v1 - v0;
-              Vector3 edge2 = v2 - v0;
-              Vector3 h = Vector3.Cross(ray.direction, edge2);
-              float a = Vector3.Dot(edge1, h);
+            if (a > -0.00001f && a < 0.00001f)
+                return false;
 
-              if (a > -0.00001f && a < 0.00001f)
-                  return false;
+            float f = 1.0f / a;
+            Vector3 s = ray.origin - v0;
+            float u = f * Vector3.Dot(s, h);
 
-              float f = 1.0f / a;
-              Vector3 s = ray.origin - v0;
-              float u = f * Vector3.Dot(s, h);
+            if (u < 0.0f || u > 1.0f)
+                return false;
 
-              if (u < 0.0f || u > 1.0f)
-                  return false;
+            Vector3 q = Vector3.Cross(s, edge1);
+            float v = f * Vector3.Dot(ray.direction, q);
 
-              Vector3 q = Vector3.Cross(s, edge1);
-              float v = f * Vector3.Dot(ray.direction, q);
+            if (v < 0.0f || u + v > 1.0f)
+                return false;
 
-              if (v < 0.0f || u + v > 1.0f)
-                  return false;
+            t = f * Vector3.Dot(edge2, q);
+            if (t > 0.00001f)
+            {
+                normal = Vector3.Cross(edge1, edge2).normalized;
+                return true;
+            }
 
-              t = f * Vector3.Dot(edge2, q);
-              if (t > 0.00001f)
-              {
-                  normal = Vector3.Cross(edge1, edge2).normalized;
-                  return true;
-              }
-
-              return false;
-          }
-      }
-  }
-  
+            return false;
+        }
+    }
+}

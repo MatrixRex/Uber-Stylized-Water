@@ -26,6 +26,7 @@ namespace RiverTools
                 if (EditorUtility.DisplayDialog("Reset Mesh", "Are you sure you want to discard painted changes and revert to the original mesh?", "Yes", "No"))
                 {
                     painter.ResetToOriginal();
+                    VertexColorPainterWindow.RefreshOpenWindows();
                     GUIUtility.ExitGUI();
                 }
             }
@@ -37,6 +38,7 @@ namespace RiverTools
                 if (!string.IsNullOrEmpty(savePath))
                 {
                     painter.ExportMesh(savePath);
+                    VertexColorPainterWindow.RefreshOpenWindows();
                     GUIUtility.ExitGUI();
                 }
             }

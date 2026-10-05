@@ -1,5 +1,8 @@
 using System.Collections.Generic;
 using UnityEngine;
+#if UNITY_EDITOR
+using UnityEditor;
+#endif
 
 namespace RiverTools
 {
@@ -7,6 +10,12 @@ namespace RiverTools
     [RequireComponent(typeof(MeshFilter), typeof(MeshRenderer))]
     public class VertexColorPainter : MonoBehaviour
     {
+        /// <summary>Vertex colour of unpainted vertices. Alpha 1 = no overlay.</summary>
+        public static readonly Color DefaultVertexColor = new Color(0f, 0f, 0f, 1f);
+
+        /// <summary>UV2 of unpainted vertices. W 0 = no reduction.</summary>
+        public static readonly Vector4 DefaultUV2 = new Vector4(1f, 1f, 1f, 0f);
+
         [HideInInspector] [SerializeField] private Mesh m_OriginalMesh;
         [HideInInspector] [SerializeField] private Mesh m_CopyMesh;
 
@@ -15,21 +24,34 @@ namespace RiverTools
 
         public void Initialize(Mesh original)
         {
-            m_OriginalMesh = original;
             if (original == null) return;
+
+            var filter = GetComponent<MeshFilter>();
+
+            #if UNITY_EDITOR
+            if (!Application.isPlaying)
+                Undo.RecordObject(filter, "Initialize Vertex Painter");
+            #endif
+
+            m_OriginalMesh = original;
 
             // Duplicate original mesh to prevent mutating the source asset
             m_CopyMesh = Instantiate(original);
             m_CopyMesh.name = original.name + "_ColorPainted";
 
-            // Initialize vertex colors array to clear black with 1.0 alpha (no overlay) if missing
+            #if UNITY_EDITOR
+            if (!Application.isPlaying)
+                Undo.RegisterCreatedObjectUndo(m_CopyMesh, "Initialize Vertex Painter");
+            #endif
+
+            // Initialize vertex colors array to the unpainted default if missing
             Color[] colors = m_CopyMesh.colors;
             if (colors == null || colors.Length != m_CopyMesh.vertexCount)
             {
                 colors = new Color[m_CopyMesh.vertexCount];
                 for (int i = 0; i < colors.Length; i++)
                 {
-                    colors[i] = new Color(0f, 0f, 0f, 1f); // Alpha = 1.0 (no overlay)
+                    colors[i] = DefaultVertexColor;
                 }
                 m_CopyMesh.colors = colors;
             }
@@ -42,32 +64,41 @@ namespace RiverTools
                 uv2 = new List<Vector4>(m_CopyMesh.vertexCount);
                 for (int i = 0; i < m_CopyMesh.vertexCount; i++)
                 {
-                    uv2.Add(new Vector4(1f, 1f, 1f, 0f)); // W component is 0 (no reduction)
+                    uv2.Add(DefaultUV2);
                 }
                 m_CopyMesh.SetUVs(1, uv2);
             }
 
-            GetComponent<MeshFilter>().sharedMesh = m_CopyMesh;
+            filter.sharedMesh = m_CopyMesh;
         }
 
         public void ResetToOriginal()
         {
+            var filter = GetComponent<MeshFilter>();
+
+            #if UNITY_EDITOR
+            if (!Application.isPlaying)
+            {
+                // Undoable. The painted copy is left alive on purpose, so Undo can bring the painting back.
+                if (m_OriginalMesh != null)
+                {
+                    Undo.RecordObject(filter, "Reset Painted Mesh");
+                    filter.sharedMesh = m_OriginalMesh;
+                }
+                Undo.DestroyObjectImmediate(this);
+                return;
+            }
+            #endif
+
             if (m_OriginalMesh != null)
             {
-                GetComponent<MeshFilter>().sharedMesh = m_OriginalMesh;
+                filter.sharedMesh = m_OriginalMesh;
             }
             if (m_CopyMesh != null)
             {
-                if (Application.isPlaying)
-                    Destroy(m_CopyMesh);
-                else
-                    DestroyImmediate(m_CopyMesh);
+                Destroy(m_CopyMesh);
             }
-
-            if (Application.isPlaying)
-                Destroy(this);
-            else
-                DestroyImmediate(this, true);
+            Destroy(this);
         }
 
         public void ExportMesh(string savePath)
@@ -76,8 +107,8 @@ namespace RiverTools
             if (m_CopyMesh == null) return;
 
             // Save copy mesh as an Asset in the project
-            UnityEditor.AssetDatabase.CreateAsset(m_CopyMesh, savePath);
-            UnityEditor.AssetDatabase.SaveAssets();
+            AssetDatabase.CreateAsset(m_CopyMesh, savePath);
+            AssetDatabase.SaveAssets();
 
             // Update MeshFilter to reference the newly saved Asset mesh
             GetComponent<MeshFilter>().sharedMesh = m_CopyMesh;
@@ -86,7 +117,7 @@ namespace RiverTools
             if (Application.isPlaying)
                 Destroy(this);
             else
-                DestroyImmediate(this, true);
+                DestroyImmediate(this);
 #endif
         }
     }

@@ -609,19 +609,18 @@ namespace RiverTools
             m_Mesh.SetNormals(normals);
             m_Mesh.SetUVs(0, uvs);
 
-            // Initialize vertex colors to clear black with 1.0 alpha (no overlay)
+            // Unpainted defaults, shared with the vertex painter so both agree
             Color[] colors = new Color[vertices.Count];
             for (int k = 0; k < colors.Length; k++)
             {
-                colors[k] = new Color(0f, 0f, 0f, 1f);
+                colors[k] = VertexColorPainter.DefaultVertexColor;
             }
             m_Mesh.colors = colors;
 
-            // Initialize UV2 (channel 1) with Vector4 values (1, 1, 1, 0)
             List<Vector4> uv2 = new List<Vector4>(vertices.Count);
             for (int k = 0; k < vertices.Count; k++)
             {
-                uv2.Add(new Vector4(1f, 1f, 1f, 0f));
+                uv2.Add(VertexColorPainter.DefaultUV2);
             }
             m_Mesh.SetUVs(1, uv2);
 
