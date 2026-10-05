@@ -8,8 +8,10 @@
 // WaterDepthSystem provides (world ground XZ in world mode, or the ground mapped
 // back to mesh UV via GroundToMeshUV in mesh mode). We don't reselect the UV here
 // — we only branch how the two dual-sample taps PAN within it:
-//   world  -> opposed + rotated taps, drifts cancel, no flow direction
-//   meshUV -> both taps travel downstream, so the caustic web flows with the river
+//   world  -> tap 2 rotated ~60 deg and panned opposite to tap 1, drifts cancel, no net flow
+//   meshUV -> both taps scroll along V only, in opposite directions at different speeds
+//             (-0.7 and +0.1), so the web keeps churning while the faster tap sets a
+//             net flow along the river's V axis
 // The dual sampling (min of two taps) is the standard caustic-web + anti-tiling trick.
 
 void TwoWayCaustics_float(
@@ -38,17 +40,16 @@ void TwoWayCaustics_float(
         distortion
     );
 
-    // 2. Both modes share the same decorrelated, cancelling tap pair for a chaotic
-    //    non-directional churn: rotate tap 2's domain ~60 deg to break the shared
-    //    texture, then pan it at the exact opposite apparent velocity to tap 1 (undoing
-    //    that rotation and the tiling ratio) so the two drifts cancel to no net flow.
+    // Two taps of the same texture at slightly different scales (0.5x and 0.87x), then
+    // min'd together. How they pan depends on the mode, see the branches below.
     float2 tile1 = CausticsScale * 0.5;
     float2 tile2 = CausticsScale * 0.87;
     float2 uv1, uv2;
 
     if (UseMeshUV)
     {
-        // River mode: Scroll both taps downstream along the V-axis at ±45 degree angles.
+        // River mode: no rotation. Both taps scroll along V only: tap 1 fast (-0.7), tap 2
+        // slowly the other way (+0.1). Tap 2's U is mirrored (negative tile) to decorrelate.
         float2 speed1 = float2( 0, -0.7) * CausticsPan;
         float2 speed2 = float2(0, 0.1) * CausticsPan;
 
@@ -57,7 +58,9 @@ void TwoWayCaustics_float(
     }
     else
     {
-        // Still water mode: Cancel drifts using a 60-degree rotated tap 2 and opposite panning.
+        // Still water mode: rotate tap 2's domain ~60 deg to break the shared texture, then
+        // pan it at the exact opposite apparent velocity to tap 1 (undoing the rotation and
+        // the tiling ratio) so the two drifts cancel to no net flow.
         const float2x2 rot2 = float2x2(0.5, -0.866, 0.866, 0.5);
         float2 speed1 = float2(-0.5, -0.35) * CausticsPan;
         float2 speed2 = -mul(rot2, speed1) * (tile2 / tile1);
