@@ -34,21 +34,16 @@ namespace RiverTools
                 return;
             }
 
+            if (extrude.IsPaintLocked)
+            {
+                EditorGUILayout.HelpBox("A Vertex Color Painter is attached, so this river is frozen to keep the painted mesh. Use Reset Mesh in the painter to rebuild the river from the spline, or Export in the painter to keep the painted mesh as a baked asset.", MessageType.Info);
+            }
+
             DrawDefaultInspector();
 
-            var carver = extrude.GetComponent("RiverTerrainCarver");
-            if (carver == null)
+            if (extrude.Container != null && extrude.Container.Splines.Count > 1)
             {
-                var carverType = FindType("RiverTerrainCarver");
-                if (carverType != null)
-                {
-                    GUILayout.Space(15);
-                    GUILayout.Label("Terrain Carving Tools", EditorStyles.boldLabel);
-                    if (GUILayout.Button("Add River Terrain Carver", GUILayout.Height(30)))
-                    {
-                        Undo.AddComponent(extrude.gameObject, carverType);
-                    }
-                }
+                EditorGUILayout.HelpBox($"The container has {extrude.Container.Splines.Count} splines. This river follows spline {Mathf.Clamp(extrude.SplineIndex, 0, extrude.Container.Splines.Count - 1)} only. For another spline, add a River Extrude on a separate GameObject with this container and a different Spline Index.", MessageType.Info);
             }
 
             GUILayout.Space(15);
@@ -71,18 +66,18 @@ namespace RiverTools
         private HashSet<int> GetSelectedKnotIndices(RiverExtrude extrude)
         {
             HashSet<int> selectedKnotIndices = new HashSet<int>();
-            if (extrude == null || extrude.Container == null || extrude.Container.Spline == null)
+            if (extrude == null || extrude.Container == null || extrude.ActiveSpline == null)
                 return selectedKnotIndices;
 
             var container = extrude.Container;
-            var splineInfo = new SplineInfo(container, 0);
+            var splineInfo = new SplineInfo(container, Mathf.Clamp(extrude.SplineIndex, 0, container.Splines.Count - 1));
 
             // 1. Query selected knots for this spline
             List<SelectableKnot> selectedKnots = new List<SelectableKnot>();
             SplineSelection.GetElements(splineInfo, selectedKnots);
             foreach (var knot in selectedKnots)
             {
-                if (knot.KnotIndex >= 0 && knot.KnotIndex < container.Spline.Count)
+                if (knot.KnotIndex >= 0 && knot.KnotIndex < extrude.ActiveSpline.Count)
                 {
                     selectedKnotIndices.Add(knot.KnotIndex);
                 }
@@ -93,7 +88,7 @@ namespace RiverTools
             SplineSelection.GetElements(splineInfo, selectedTangents);
             foreach (var tangent in selectedTangents)
             {
-                if (tangent.KnotIndex >= 0 && tangent.KnotIndex < container.Spline.Count)
+                if (tangent.KnotIndex >= 0 && tangent.KnotIndex < extrude.ActiveSpline.Count)
                 {
                     selectedKnotIndices.Add(tangent.KnotIndex);
                 }
@@ -102,13 +97,49 @@ namespace RiverTools
             return selectedKnotIndices;
         }
 
+        // Styles are built once. Allocating them every OnSceneGUI (several times per frame) creates garbage.
+        private static GUIStyle s_LabelStyle;
+        private static GUIStyle s_LabelBgStyle;
+
+        private static GUIStyle LabelStyle
+        {
+            get
+            {
+                if (s_LabelStyle == null)
+                {
+                    s_LabelStyle = new GUIStyle(EditorStyles.boldLabel)
+                    {
+                        alignment = TextAnchor.MiddleCenter,
+                        fontSize = 12
+                    };
+                    s_LabelStyle.normal.textColor = Color.white;
+                }
+                return s_LabelStyle;
+            }
+        }
+
+        private static GUIStyle LabelBgStyle
+        {
+            get
+            {
+                if (s_LabelBgStyle == null)
+                {
+                    s_LabelBgStyle = new GUIStyle(GUI.skin.box)
+                    {
+                        padding = new RectOffset(6, 6, 2, 2)
+                    };
+                }
+                return s_LabelBgStyle;
+            }
+        }
+
         private void OnSceneGUI()
         {
             RiverExtrude extrude = (RiverExtrude)target;
-            if (extrude == null || extrude.IsBaked || extrude.Container == null || extrude.Container.Spline == null)
+            if (extrude == null || extrude.IsBaked || extrude.IsPaintLocked || extrude.ActiveSpline == null)
                 return;
 
-            var spline = extrude.Container.Spline;
+            var spline = extrude.ActiveSpline;
             int knotCount = spline.Count;
             if (knotCount < 1)
                 return;
@@ -117,18 +148,8 @@ namespace RiverTools
             if (selectedIndices.Count == 0)
                 return;
 
-            // Set up Label style
-            GUIStyle labelStyle = new GUIStyle(EditorStyles.boldLabel)
-            {
-                alignment = TextAnchor.MiddleCenter,
-                fontSize = 12
-            };
-            labelStyle.normal.textColor = Color.white;
-
-            GUIStyle labelBgStyle = new GUIStyle(GUI.skin.box)
-            {
-                padding = new RectOffset(6, 6, 2, 2)
-            };
+            GUIStyle labelStyle = LabelStyle;
+            GUIStyle labelBgStyle = LabelBgStyle;
 
             // Draw width gizmos ONLY for selected knots
             foreach (int i in selectedIndices)
@@ -213,16 +234,35 @@ namespace RiverTools
             }
         }
 
+        // Rebuilds the river and returns its mesh, or shows a dialog and returns false if there is
+        // nothing worth baking (no spline, fewer than 2 knots, or an empty mesh).
+        private static bool TryGetBakeableMesh(RiverExtrude extrude, out Mesh mesh)
+        {
+            mesh = null;
+
+            if (extrude.IsPaintLocked)
+            {
+                EditorUtility.DisplayDialog("Bake Mesh Error", "A Vertex Color Painter is attached. Reset or export it first, then bake.", "OK");
+                return false;
+            }
+
+            extrude.Rebuild();
+            mesh = extrude.GeneratedMesh;
+
+            if (mesh == null || mesh.vertexCount == 0 || mesh.subMeshCount == 0 || mesh.GetIndexCount(0) == 0)
+            {
+                EditorUtility.DisplayDialog("Bake Mesh Error", "The river has no mesh to bake. Check that the Spline Container is assigned and its spline has at least 2 knots.", "OK");
+                mesh = null;
+                return false;
+            }
+
+            return true;
+        }
+
         private static void BakeToAsset(RiverExtrude extrude)
         {
-            extrude.Rebuild();
-
-            Mesh sourceMesh = extrude.GeneratedMesh;
-            if (sourceMesh == null)
-            {
-                EditorUtility.DisplayDialog("Bake Mesh Error", "No generated mesh found on RiverExtrude. Make sure the spline is set up correctly.", "OK");
+            if (!TryGetBakeableMesh(extrude, out Mesh sourceMesh))
                 return;
-            }
 
             string defaultName = extrude.gameObject.name + "_RiverMesh";
             string path = EditorUtility.SaveFilePanelInProject("Save Mesh Asset", defaultName, "asset", "Please enter a file name to save the mesh to");
@@ -233,7 +273,13 @@ namespace RiverTools
             meshToSave.name = Path.GetFileNameWithoutExtension(path);
             meshToSave.hideFlags = HideFlags.None;
 
+            // One undo step for the whole bake, including the new asset.
+            Undo.IncrementCurrentGroup();
+            Undo.SetCurrentGroupName("Bake River to Asset");
+            int undoGroup = Undo.GetCurrentGroup();
+
             AssetDatabase.CreateAsset(meshToSave, path);
+            Undo.RegisterCreatedObjectUndo(meshToSave, "Bake to Asset");
             AssetDatabase.SaveAssets();
             AssetDatabase.Refresh();
 
@@ -276,6 +322,7 @@ namespace RiverTools
 
             EditorUtility.SetDirty(extrude);
             UnityEditor.SceneManagement.EditorSceneManager.MarkSceneDirty(extrude.gameObject.scene);
+            Undo.CollapseUndoOperations(undoGroup);
 
             EditorUtility.DisplayDialog("Bake Mesh Success", $"Mesh successfully saved to:\n{path}\n\nThe RiverExtrude component is now locked in baked mode.", "OK");
         }
@@ -305,14 +352,8 @@ namespace RiverTools
 
         private static void BakeToOBJ(RiverExtrude extrude)
         {
-            extrude.Rebuild();
-
-            Mesh sourceMesh = extrude.GeneratedMesh;
-            if (sourceMesh == null)
-            {
-                EditorUtility.DisplayDialog("Bake Mesh Error", "No generated mesh found on RiverExtrude. Make sure the spline is set up correctly.", "OK");
+            if (!TryGetBakeableMesh(extrude, out Mesh sourceMesh))
                 return;
-            }
 
             string defaultName = extrude.gameObject.name + "_RiverMesh";
             string path = EditorUtility.SaveFilePanel("Save OBJ File", "Assets", defaultName, "obj");
@@ -406,17 +447,6 @@ namespace RiverTools
             }
 
             return sb.ToString();
-        }
-
-        private static System.Type FindType(string typeName)
-        {
-            foreach (var assembly in System.AppDomain.CurrentDomain.GetAssemblies())
-            {
-                var type = assembly.GetType(typeName) ?? assembly.GetType("RiverTools." + typeName);
-                if (type != null)
-                    return type;
-            }
-            return null;
         }
     }
 }

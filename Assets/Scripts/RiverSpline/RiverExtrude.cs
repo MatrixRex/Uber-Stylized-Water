@@ -27,6 +27,9 @@ namespace RiverTools
         [Header("Source")]
         [SerializeField] SplineContainer m_Container;
 
+        [Tooltip("Which spline of the container the river follows (0 = first). A container can hold several splines, but one RiverExtrude builds one river from one spline.")]
+        [SerializeField, Min(0)] int m_SplineIndex = 0;
+
         [Header("Orientation")]
         [Tooltip("KeepLevel forces the river surface cross-section to stay flat and level (no banking/tilt along curves). SplineKnotRotation follows Unity Spline knot roll angles.")]
         [SerializeField] RiverOrientationMode m_OrientationMode = RiverOrientationMode.KeepLevel;
@@ -61,6 +64,7 @@ namespace RiverTools
 
         Mesh m_Mesh;
         bool m_RebuildRequested = true;
+        bool m_WasPaintLocked;
 
         public Mesh GeneratedMesh => m_Mesh;
 
@@ -88,16 +92,52 @@ namespace RiverTools
             set { m_Container = value; m_RebuildRequested = true; }
         }
 
+        public int SplineIndex
+        {
+            get => m_SplineIndex;
+            set { m_SplineIndex = Mathf.Max(0, value); m_RebuildRequested = true; }
+        }
+
+        /// <summary>
+        /// The spline of the container this river follows, or null if there is none.
+        /// The index is clamped, so a stale value never points past the end of the container.
+        /// </summary>
+        public Spline ActiveSpline
+        {
+            get
+            {
+                if (m_Container == null) return null;
+                var splines = m_Container.Splines;
+                if (splines == null || splines.Count == 0) return null;
+                return splines[ActiveSplineIndex];
+            }
+        }
+
+        int ActiveSplineIndex
+        {
+            get
+            {
+                int count = m_Container != null && m_Container.Splines != null ? m_Container.Splines.Count : 0;
+                return Mathf.Clamp(m_SplineIndex, 0, Mathf.Max(0, count - 1));
+            }
+        }
+
+        /// <summary>
+        /// True while a VertexColorPainter is attached and showing its painted mesh copy. The river then
+        /// stays frozen: it won't swap the mesh, rebuild, or reset the painted colours and UV2.
+        /// </summary>
+        public bool IsPaintLocked => TryGetComponent<VertexColorPainter>(out var painter) && painter.CopyMesh != null;
+
         public RiverOrientationMode OrientationMode
         {
             get => m_OrientationMode;
-            set { m_OrientationMode = value; m_RebuildRequested = true; NotifyListeners(); }
+            set { m_OrientationMode = value; m_RebuildRequested = true; }
         }
 
         public float BaseWidth
         {
             get => m_BaseWidth;
-            set { m_BaseWidth = Mathf.Max(0f, value); m_RebuildRequested = true; NotifyListeners(); }
+            set { m_BaseWidth = Mathf.Max(0f, value); m_RebuildRequested = true; }
         }
 
         /// <summary>
@@ -120,7 +160,6 @@ namespace RiverTools
             EnsureKnotWidthListSize(knotIndex + 1);
             m_KnotWidthMultipliers[knotIndex] = Mathf.Max(0f, multiplier);
             m_RebuildRequested = true;
-            NotifyListeners();
         }
 
         void EnsureKnotWidthListSize(int count)
@@ -132,7 +171,7 @@ namespace RiverTools
         public float TargetQuadSize
         {
             get => m_TargetQuadSize;
-            set { m_TargetQuadSize = Mathf.Max(0.05f, value); m_RebuildRequested = true; NotifyListeners(); }
+            set { m_TargetQuadSize = Mathf.Max(0.05f, value); m_RebuildRequested = true; }
         }
 
         public float UTexelSize
@@ -157,6 +196,17 @@ namespace RiverTools
         void OnDisable()
         {
             Spline.Changed -= OnSplineChanged;
+        }
+
+        void OnDestroy()
+        {
+            // The generated mesh is DontSave and owned by this component, so free it with the component.
+            if (m_Mesh != null)
+            {
+                if (Application.isPlaying) Destroy(m_Mesh);
+                else DestroyImmediate(m_Mesh);
+                m_Mesh = null;
+            }
         }
 
         /// <summary>
@@ -185,8 +235,10 @@ namespace RiverTools
             m_TargetQuadSize = Mathf.Max(0.05f, m_TargetQuadSize);
             m_UTexelSize = Mathf.Max(0.01f, m_UTexelSize);
             m_VTexelSize = Mathf.Max(0.01f, m_VTexelSize);
+            m_SplineIndex = Mathf.Max(0, m_SplineIndex);
+            // Rebuild() notifies once it has run. Calling NotifyListeners() here would SendMessage
+            // from OnValidate, which Unity forbids.
             m_RebuildRequested = true;
-            NotifyListeners();
         }
 
         /// <summary>
@@ -200,7 +252,6 @@ namespace RiverTools
 
             // Broadcast message to attached components on the same GameObject
             SendMessage("OnRiverChanged", this, SendMessageOptions.DontRequireReceiver);
-            SendMessage("RequestCarve", SendMessageOptions.DontRequireReceiver);
         }
 
         [System.Obsolete("Use NotifyListeners() or OnRiverChanged event instead.")]
@@ -208,24 +259,85 @@ namespace RiverTools
 
         void OnSplineChanged(Spline spline, int knotIndex, SplineModification modification)
         {
-            if (!m_RebuildOnSplineChange || m_Container == null)
+            // Only react to the spline this river follows.
+            if (m_Container == null || spline != ActiveSpline)
                 return;
 
-            // Rebuild if the modified spline belongs to our container.
-            if (spline == m_Container.Spline)
+            // Widths are stored per knot index, so adding or removing a knot must shift them with it.
+            // The count check makes this a no-op when the list was already out of step.
+            if (modification == SplineModification.KnotInserted && m_KnotWidthMultipliers.Count == spline.Count - 1)
+                InsertKnotWidth(knotIndex);
+            else if (modification == SplineModification.KnotRemoved && m_KnotWidthMultipliers.Count == spline.Count + 1)
+                RemoveKnotWidth(knotIndex);
+
+            if (m_RebuildOnSplineChange)
                 m_RebuildRequested = true;
+        }
+
+        // New knots start at the width of their neighbours, so inserting one doesn't pinch the river.
+        void InsertKnotWidth(int knotIndex)
+        {
+            #if UNITY_EDITOR
+            UnityEditor.Undo.RecordObject(this, "Insert Knot Width");
+            #endif
+
+            int index = Mathf.Clamp(knotIndex, 0, m_KnotWidthMultipliers.Count);
+            float prev = index > 0 ? m_KnotWidthMultipliers[index - 1]
+                                   : (m_KnotWidthMultipliers.Count > 0 ? m_KnotWidthMultipliers[0] : 1f);
+            float next = index < m_KnotWidthMultipliers.Count ? m_KnotWidthMultipliers[index] : prev;
+            m_KnotWidthMultipliers.Insert(index, (prev + next) * 0.5f);
+        }
+
+        void RemoveKnotWidth(int knotIndex)
+        {
+            if (knotIndex < 0 || knotIndex >= m_KnotWidthMultipliers.Count)
+                return;
+
+            #if UNITY_EDITOR
+            UnityEditor.Undo.RecordObject(this, "Remove Knot Width");
+            #endif
+
+            m_KnotWidthMultipliers.RemoveAt(knotIndex);
         }
 
         void Update()
         {
-            if (m_RebuildEveryFrame)
-                m_RebuildRequested = true;
-
-            if (m_RebuildRequested)
+            // A vertex painter owns the mesh while it is attached. Stay out of its way, and pick the
+            // river back up when it goes.
+            bool paintLocked = IsPaintLocked;
+            if (paintLocked != m_WasPaintLocked)
             {
-                Rebuild();
+                m_WasPaintLocked = paintLocked;
+                if (!paintLocked) ResumeAfterPainter();
+            }
+            if (paintLocked)
+                return;
+
+            // RebuildEveryFrame keeps the mesh fresh without announcing a change every frame.
+            // Listeners are only notified for a real change (m_RebuildRequested).
+            bool changed = m_RebuildRequested;
+            if (changed || m_RebuildEveryFrame)
+            {
+                Rebuild(changed);
                 m_RebuildRequested = false;
             }
+        }
+
+        void ResumeAfterPainter()
+        {
+            #if UNITY_EDITOR
+            // If the painter exported its mesh to an asset, keep that mesh instead of overwriting it:
+            // adopt it as the baked mesh. (Release Bake in the inspector brings the procedural river back.)
+            var filter = GetComponent<MeshFilter>();
+            if (!m_IsBaked && filter != null && filter.sharedMesh != null && filter.sharedMesh != m_Mesh
+                && UnityEditor.EditorUtility.IsPersistent(filter.sharedMesh))
+            {
+                m_BakedMesh = filter.sharedMesh;
+                m_IsBaked = true;
+            }
+            #endif
+
+            m_RebuildRequested = true;
         }
 
         /// <summary>
@@ -234,7 +346,7 @@ namespace RiverTools
         /// </summary>
         public void EvaluateFrame(float t, out float3 worldPos, out float3 fwd, out float3 up, out float3 right)
         {
-            if (m_Container == null || m_Container.Spline == null)
+            if (ActiveSpline == null)
             {
                 worldPos = transform.position;
                 fwd = transform.forward;
@@ -243,7 +355,7 @@ namespace RiverTools
                 return;
             }
 
-            m_Container.Evaluate(t, out worldPos, out float3 tangent, out float3 splineUp);
+            m_Container.Evaluate(ActiveSplineIndex, t, out worldPos, out float3 tangent, out float3 splineUp);
             fwd = math.normalizesafe(tangent, new float3(0, 0, 1));
 
             if (m_OrientationMode == RiverOrientationMode.KeepLevel)
@@ -266,10 +378,10 @@ namespace RiverTools
         /// </summary>
         public void AlignKnotRotationsLevel()
         {
-            if (m_Container == null || m_Container.Spline == null)
+            var spline = ActiveSpline;
+            if (spline == null)
                 return;
 
-            var spline = m_Container.Spline;
             int count = spline.Count;
             if (count == 0) return;
 
@@ -287,7 +399,6 @@ namespace RiverTools
             }
 
             m_RebuildRequested = true;
-            NotifyListeners();
         }
 
         /// <summary>
@@ -295,10 +406,11 @@ namespace RiverTools
         /// </summary>
         public float GetEvaluatedWidthAt(float normalizedT)
         {
-            if (m_Container == null || m_Container.Spline == null)
+            var spline = ActiveSpline;
+            if (spline == null)
                 return m_BaseWidth;
 
-            float mult = EvaluateKnotWidthMultiplier(m_Container.Spline, normalizedT, m_Container.Spline.Count);
+            float mult = EvaluateKnotWidthMultiplier(spline, normalizedT, spline.Count);
             return Mathf.Max(0f, m_BaseWidth * mult);
         }
 
@@ -336,6 +448,9 @@ namespace RiverTools
 
         void EnsureMeshExists()
         {
+            if (IsPaintLocked)
+                return;
+
             var filter = GetComponent<MeshFilter>();
             if (m_IsBaked)
             {
@@ -361,8 +476,17 @@ namespace RiverTools
         /// Rebuild the river mesh immediately. Safe to call manually (e.g. from an
         /// editor tool or after procedurally changing the spline/width curve).
         /// </summary>
-        public void Rebuild()
+        public void Rebuild() => Rebuild(true);
+
+        /// <summary>
+        /// Rebuild the river mesh. notify = false skips the change notification (used for the
+        /// per-frame rebuild, where nothing actually changed).
+        /// </summary>
+        public void Rebuild(bool notify)
         {
+            if (IsPaintLocked)
+                return;
+
             if (m_IsBaked)
             {
                 EnsureMeshExists();
@@ -374,15 +498,14 @@ namespace RiverTools
                 return;
             }
 
-            if (m_Container == null || m_Container.Spline == null || m_Container.Spline.Count < 2)
+            var spline = ActiveSpline;
+            if (spline == null || spline.Count < 2)
                 return;
 
             EnsureMeshExists();
 
-            var spline = m_Container.Spline;
-
             // World-space length (accounts for this transform's scale/rotation).
-            float length = m_Container.CalculateLength();
+            float length = m_Container.CalculateLength(ActiveSplineIndex);
             if (length <= 0f)
                 return;
 
@@ -509,7 +632,8 @@ namespace RiverTools
             if (m_UpdateMeshCollider && TryGetComponent<MeshCollider>(out var collider))
                 collider.sharedMesh = m_Mesh;
 
-            NotifyListeners();
+            if (notify)
+                NotifyListeners();
         }
     }
 }
