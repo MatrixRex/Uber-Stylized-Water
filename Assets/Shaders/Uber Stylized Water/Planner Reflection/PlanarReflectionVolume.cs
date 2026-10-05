@@ -13,7 +13,7 @@ public class PlanarReflectionVolume : MonoBehaviour
     public bool isGlobal = false;
 
     [Range(0.01f, 1f)] public float renderScale = 1f;
-    public LayerMask reflectionLayer = -1;
+    public LayerMask reflectionLayer = ~(1 << 4); // default: everything except the Water layer
     public bool reflectSkybox;
     [System.Obsolete("Use reflectionTargets instead")]
     [HideInInspector]
@@ -35,7 +35,6 @@ public class PlanarReflectionVolume : MonoBehaviour
 
     void OnEnable()
     {
-        reflectionLayer = ~(1 << 4);
         UpdateTargetMaterials();
         PlanarReflectionManager.RegisterVolume(this);
     }
