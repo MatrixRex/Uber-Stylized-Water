@@ -2,7 +2,6 @@ using UnityEngine;
 using UnityEditor;
 using UnityEngine.Rendering;
 using UnityEngine.Rendering.Universal;
-using System.Reflection;
 
 public static class RendererSetupEditor
 {
@@ -22,16 +21,9 @@ public static class RendererSetupEditor
             return;
         }
 
-        // 2. Retrieve renderer data list via reflection
-        FieldInfo rendererDataListField = typeof(UniversalRenderPipelineAsset).GetField("m_RendererDataList", BindingFlags.NonPublic | BindingFlags.Instance);
-        if (rendererDataListField == null)
-        {
-            EditorUtility.DisplayDialog("UWa Setup Renderer", "Could not find 'm_RendererDataList' in UniversalRenderPipelineAsset via reflection.", "OK");
-            return;
-        }
-
-        ScriptableRendererData[] rendererDataList = rendererDataListField.GetValue(urpAsset) as ScriptableRendererData[];
-        if (rendererDataList == null || rendererDataList.Length == 0)
+        // 2. Retrieve the renderer data list (public API)
+        var rendererDataList = urpAsset.rendererDataList;
+        if (rendererDataList.Length == 0)
         {
             EditorUtility.DisplayDialog("UWa Setup Renderer", "The URP asset has no renderers configured.", "OK");
             return;
@@ -52,12 +44,27 @@ public static class RendererSetupEditor
             return;
         }
 
-        // 4. Check if feature already exists
+        // 4. Check if feature already exists. Matched by name, or by what it does (a RenderObjects
+        //    pass that stencil-culls the water layer), so a renamed copy still counts.
         string featureName = "WaterStencilCullFeature";
+        int waterLayer = LayerMask.NameToLayer("Water");
+        if (waterLayer < 0 || waterLayer > 31)
+        {
+            waterLayer = 4; // Unity's default Water layer
+        }
+
         ScriptableRendererFeature existingFeature = null;
         foreach (var feature in rendererData.rendererFeatures)
         {
-            if (feature != null && feature.name == featureName)
+            if (feature == null) continue;
+
+            bool sameName = feature.name == featureName;
+            bool sameEffect = feature is RenderObjects ro
+                && ro.settings.filterSettings.LayerMask == (1 << waterLayer)
+                && ro.settings.stencilSettings.overrideStencilState
+                && ro.settings.stencilSettings.stencilCompareFunction == CompareFunction.NotEqual;
+
+            if (sameName || sameEffect)
             {
                 existingFeature = feature;
                 break;
@@ -81,11 +88,6 @@ public static class RendererSetupEditor
         
         // Filter Settings
         newFeature.settings.filterSettings.RenderQueueType = RenderQueueType.Transparent;
-        int waterLayer = LayerMask.NameToLayer("Water");
-        if (waterLayer < 0 || waterLayer > 31)
-        {
-            waterLayer = 4; // Unity's default Water layer
-        }
         newFeature.settings.filterSettings.LayerMask = 1 << waterLayer;
         newFeature.settings.filterSettings.PassNames = null;
 
@@ -101,85 +103,54 @@ public static class RendererSetupEditor
         newFeature.settings.stencilSettings.failOperation = StencilOp.Keep;
         newFeature.settings.stencilSettings.zFailOperation = StencilOp.Keep;
 
-        // Add to AssetDatabase as sub-asset
+        // Add to AssetDatabase as sub-asset. Registering the creation lets Undo remove the
+        // sub-asset again, not just the entry in the feature list.
         AssetDatabase.AddObjectToAsset(newFeature, rendererData);
+        Undo.RegisterCreatedObjectUndo(newFeature, "Add Water Stencil Cull Feature");
         rendererData.rendererFeatures.Add(newFeature);
 
-        // Mark dirty
+        // Mark dirty. SetDirty() makes URP rebuild the renderer's passes.
         EditorUtility.SetDirty(rendererData);
         rendererData.SetDirty();
-
-        // Invoke URP's internal validation / cache update via reflection
-        MethodInfo onValidateMethod = rendererData.GetType().GetMethod("OnValidate", BindingFlags.NonPublic | BindingFlags.Instance);
-        if (onValidateMethod != null)
-        {
-            onValidateMethod.Invoke(rendererData, null);
-        }
 
         AssetDatabase.SaveAssets();
         AssetDatabase.Refresh();
 
         EditorUtility.DisplayDialog("UWa Setup Renderer", $"Successfully added '{featureName}' feature to the renderer '{rendererData.name}'.", "OK");
-        Debug.Log($"[UWa] Added RenderObjects feature '{featureName}' to renderer '{rendererData.name}'");
     }
 
     private static int GetActiveRendererIndex(UniversalRenderPipelineAsset urpAsset)
     {
         // 1. Check if a Camera is selected in the Hierarchy
-        if (Selection.activeGameObject != null)
+        if (Selection.activeGameObject != null
+            && Selection.activeGameObject.TryGetComponent<UniversalAdditionalCameraData>(out var selectedCameraData))
         {
-            var camera = Selection.activeGameObject.GetComponent<Camera>();
-            if (camera != null && camera.TryGetComponent<UniversalAdditionalCameraData>(out var additionalCameraData))
-            {
-                int index = GetCameraRendererIndex(additionalCameraData);
-                if (index >= 0) return index;
-            }
+            int index = FindRendererIndex(urpAsset, selectedCameraData.scriptableRenderer);
+            if (index >= 0) return index;
         }
 
         // 2. Check the Main Camera in the scene
         var mainCamera = Camera.main;
         if (mainCamera != null && mainCamera.TryGetComponent<UniversalAdditionalCameraData>(out var mainCamData))
         {
-            int index = GetCameraRendererIndex(mainCamData);
+            int index = FindRendererIndex(urpAsset, mainCamData.scriptableRenderer);
             if (index >= 0) return index;
         }
 
-        // 3. Fallback: retrieve m_DefaultRendererIndex from the URP Asset via reflection
-        int defaultIndex = 0;
-        FieldInfo defaultRendererIndexField = typeof(UniversalRenderPipelineAsset).GetField("m_DefaultRendererIndex", BindingFlags.NonPublic | BindingFlags.Instance);
-        if (defaultRendererIndexField != null)
-        {
-            defaultIndex = (int)defaultRendererIndexField.GetValue(urpAsset);
-        }
-        return defaultIndex;
+        // 3. Fallback: the pipeline asset's default renderer
+        return FindRendererIndex(urpAsset, urpAsset.scriptableRenderer);
     }
 
-    private static int GetCameraRendererIndex(UniversalAdditionalCameraData cameraData)
+    // Maps a ScriptableRenderer back to its slot in the asset's renderer list (-1 if not found).
+    private static int FindRendererIndex(UniversalRenderPipelineAsset urpAsset, ScriptableRenderer renderer)
     {
-        if (cameraData == null) return -1;
+        if (renderer == null) return -1;
 
-        // Try to get rendererIndex property (sometimes public, sometimes internal/private)
-        var prop = typeof(UniversalAdditionalCameraData).GetProperty("rendererIndex", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
-        if (prop != null)
+        var dataList = urpAsset.rendererDataList;
+        for (int i = 0; i < dataList.Length; i++)
         {
-            try
-            {
-                return (int)prop.GetValue(cameraData);
-            }
-            catch {}
+            if (dataList[i] != null && urpAsset.GetRenderer(i) == renderer) return i;
         }
-        
-        // Try to get m_RendererIndex field
-        var field = typeof(UniversalAdditionalCameraData).GetField("m_RendererIndex", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
-        if (field != null)
-        {
-            try
-            {
-                return (int)field.GetValue(cameraData);
-            }
-            catch {}
-        }
-        
         return -1;
     }
 }

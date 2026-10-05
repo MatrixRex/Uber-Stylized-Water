@@ -20,7 +20,9 @@ public class PlanarReflectionManager : MonoBehaviour
             if (_instance == null)
             {
                 _instance = GameObject.FindAnyObjectByType<PlanarReflectionManager>();
-                if (_instance == null)
+                // Only auto-create while playing. Creating a GameObject from a volume's OnEnable in
+                // edit mode would silently dirty the scene; the volume inspector offers a create button.
+                if (_instance == null && Application.isPlaying)
                 {
                     var go = new GameObject("Planar Reflection Manager");
                     _instance = go.AddComponent<PlanarReflectionManager>();
@@ -36,9 +38,25 @@ public class PlanarReflectionManager : MonoBehaviour
     private RenderTextureDescriptor _previousDescriptor;
     
     private readonly int _planarReflectionTextureId = Shader.PropertyToID("_PlanarReflectionTexture");
-    private readonly int _planarReflectionBlendId = Shader.PropertyToID("_PlannerReflectionBlend");
+    private static readonly int _planarReflectionBlendId = Shader.PropertyToID("_PlannerReflectionBlend");
 
-    public static event Action<ScriptableRenderContext, Camera> BeginPlanarReflections;
+    // Blend is written per renderer through a MaterialPropertyBlock, so the shared material assets are
+    // never modified (writing them every frame kept the .mat files dirty in source control).
+    // Created on first use: MaterialPropertyBlock can't be constructed in a static initializer,
+    // which Unity may run from a MonoBehaviour constructor during deserialization.
+    private static MaterialPropertyBlock _blendBlock;
+    private static readonly Dictionary<Renderer, float> _appliedBlend = new Dictionary<Renderer, float>();
+    private static readonly HashSet<Renderer> _activeRenderers = new HashSet<Renderer>();
+    private static readonly List<Renderer> _tmpRenderers = new List<Renderer>();
+    private static readonly List<Renderer> _staleRenderers = new List<Renderer>();
+
+    public static event Action<Camera> BeginPlanarReflections;
+
+#if UNITY_EDITOR
+    private Vector3 _lastSceneViewPos;
+    private Quaternion _lastSceneViewRot;
+    private bool _sceneViewMoved;
+#endif
 
     private bool _hasLoggedCameraWarning = false;
 
@@ -57,15 +75,64 @@ public class PlanarReflectionManager : MonoBehaviour
         _volumes.Remove(volume);
     }
 
+    // Applies the blend to one renderer, skipping the write when it is unchanged.
+    public static void SetBlend(Renderer renderer, float blend)
+    {
+        if (renderer == null) return;
+        if (_appliedBlend.TryGetValue(renderer, out float current) && Mathf.Approximately(current, blend)) return;
+
+        if (_blendBlock == null) _blendBlock = new MaterialPropertyBlock();
+        renderer.GetPropertyBlock(_blendBlock);
+        _blendBlock.SetFloat(_planarReflectionBlendId, blend);
+        renderer.SetPropertyBlock(_blendBlock);
+        _appliedBlend[renderer] = blend;
+    }
+
+    // Puts a volume's targets back to "no planar reflection" (blend 1).
+    public static void ResetBlend(PlanarReflectionVolume volume)
+    {
+        if (volume == null) return;
+        volume.GetTargetRenderers(_tmpRenderers);
+        foreach (var r in _tmpRenderers)
+        {
+            if (r != null && _appliedBlend.ContainsKey(r)) SetBlend(r, 1f);
+        }
+    }
+
     void OnEnable()
     {
         if (_instance == null) _instance = this;
+        #if UNITY_EDITOR
+        SceneView.duringSceneGui += OnSceneViewGUI;
+        #endif
     }
 
     void OnDisable()
     {
+        #if UNITY_EDITOR
+        SceneView.duringSceneGui -= OnSceneViewGUI;
+        #endif
         CleanUp();
     }
+
+#if UNITY_EDITOR
+    // Edit mode only updates the player loop when something changes. When the Scene View camera
+    // moves, ask for one update (and a repaint after it renders) so the reflection follows. This
+    // replaces the gizmo hack that forced a repaint every frame.
+    private void OnSceneViewGUI(SceneView sceneView)
+    {
+        if (Application.isPlaying || !runOnEditMode) return;
+        if (Event.current.type != EventType.Repaint || sceneView.camera == null) return;
+
+        var t = sceneView.camera.transform;
+        if (t.position == _lastSceneViewPos && t.rotation == _lastSceneViewRot) return;
+
+        _lastSceneViewPos = t.position;
+        _lastSceneViewRot = t.rotation;
+        _sceneViewMoved = true;
+        EditorApplication.QueuePlayerLoopUpdate();
+    }
+#endif
 
     void OnDestroy()
     {
@@ -81,7 +148,7 @@ public class PlanarReflectionManager : MonoBehaviour
             targetCamera = Camera.main;
             if (targetCamera != null)
             {
-                DoPlanarReflections(default, targetCamera);
+                DoPlanarReflections(targetCamera);
             }
         }
         else
@@ -111,8 +178,16 @@ public class PlanarReflectionManager : MonoBehaviour
 
             if (targetCamera != null)
             {
-                DoPlanarReflections(default, targetCamera);
+                DoPlanarReflections(targetCamera);
             }
+
+            #if UNITY_EDITOR
+            if (_sceneViewMoved)
+            {
+                _sceneViewMoved = false;
+                SceneView.RepaintAll();
+            }
+            #endif
         }
     }
 
@@ -174,41 +249,14 @@ public class PlanarReflectionManager : MonoBehaviour
         return activeVolume;
     }
 
-    private void DoPlanarReflections(ScriptableRenderContext context, Camera camera)
+    private void DoPlanarReflections(Camera camera)
     {
         if (camera.cameraType == CameraType.Reflection || camera.cameraType == CameraType.Preview) return;
 
         float activeBlend;
         PlanarReflectionVolume activeVolume = FindActiveVolume(camera, out activeBlend);
 
-        // Update all volumes' target materials
-        foreach (var volume in _volumes)
-        {
-            if (volume == null) continue;
-            volume.UpdateTargetMaterials();
-            if (volume.targetMaterials == null || volume.targetMaterials.Count == 0) continue;
-
-            if (activeVolume == volume)
-            {
-                foreach (var mat in volume.targetMaterials)
-                {
-                    if (mat != null) mat.SetFloat(_planarReflectionBlendId, activeBlend);
-                }
-            }
-            else
-            {
-                foreach (var mat in volume.targetMaterials)
-                {
-                    if (mat != null)
-                    {
-                        if (activeVolume == null || !activeVolume.targetMaterials.Contains(mat))
-                        {
-                            mat.SetFloat(_planarReflectionBlendId, 1f);
-                        }
-                    }
-                }
-            }
-        }
+        UpdateBlends(activeVolume, activeBlend);
 
         if (activeVolume == null || activeBlend >= 1f) return;
 
@@ -218,16 +266,50 @@ public class PlanarReflectionManager : MonoBehaviour
         var data = new PlanarReflectionSettingData();
         data.Set();
 
-        BeginPlanarReflections?.Invoke(context, _reflectionCamera);
+        BeginPlanarReflections?.Invoke(_reflectionCamera);
 
-        var activePrimaryTarget = activeVolume.GetPrimaryTarget();
-        if (activePrimaryTarget != null && _reflectionCamera.WorldToViewportPoint(activePrimaryTarget.transform.position).z < 100000)
+        if (activeVolume.GetPrimaryTarget() != null)
         {
             RenderPipeline.SubmitRenderRequest(_reflectionCamera, new UniversalRenderPipeline.SingleCameraRequest());
         }
 
         data.Restore();
         Shader.SetGlobalTexture(_planarReflectionTextureId, _reflectionTexture);
+    }
+
+    // Active volume's targets get the blend factor; targets of every other volume get 1 (no planar
+    // reflection), unless a renderer is also a target of the active volume.
+    private void UpdateBlends(PlanarReflectionVolume activeVolume, float activeBlend)
+    {
+        // Forget renderers that were destroyed
+        _staleRenderers.Clear();
+        foreach (var r in _appliedBlend.Keys)
+        {
+            if (r == null) _staleRenderers.Add(r);
+        }
+        foreach (var r in _staleRenderers) _appliedBlend.Remove(r);
+
+        _activeRenderers.Clear();
+        if (activeVolume != null)
+        {
+            activeVolume.GetTargetRenderers(_tmpRenderers);
+            foreach (var r in _tmpRenderers)
+            {
+                _activeRenderers.Add(r);
+                SetBlend(r, activeBlend);
+            }
+        }
+
+        foreach (var volume in _volumes)
+        {
+            if (volume == null || volume == activeVolume) continue;
+
+            volume.GetTargetRenderers(_tmpRenderers);
+            foreach (var r in _tmpRenderers)
+            {
+                if (!_activeRenderers.Contains(r)) SetBlend(r, 1f);
+            }
+        }
     }
 
     private void UpdateReflectionCamera(Camera realCamera, PlanarReflectionVolume volume)
@@ -371,8 +453,9 @@ public class PlanarReflectionManager : MonoBehaviour
 
     RenderTextureDescriptor GetDescriptor(Camera camera, float pipelineRenderScale, float renderScale)
     {
-        var width = (int)Mathf.Max(camera.pixelWidth * pipelineRenderScale * renderScale);
-        var height = (int)Mathf.Max(camera.pixelHeight * pipelineRenderScale * renderScale);
+        // Clamp to 1 so a minimized view never asks for a zero-sized render texture
+        var width = Mathf.Max(1, (int)(camera.pixelWidth * pipelineRenderScale * renderScale));
+        var height = Mathf.Max(1, (int)(camera.pixelHeight * pipelineRenderScale * renderScale));
         var hdr = camera.allowHDR;
         var renderTextureFormat = hdr ? RenderTextureFormat.DefaultHDR : RenderTextureFormat.Default;
 
@@ -447,8 +530,8 @@ public class PlanarReflectionManager : MonoBehaviour
 
     void SafeDestroyObject(UnityEngine.Object obj)
     {
-        if (Application.isEditor) DestroyImmediate(obj);
-        else Destroy(obj);
+        if (Application.isPlaying) Destroy(obj);
+        else DestroyImmediate(obj);
     }
 
     class PlanarReflectionSettingData

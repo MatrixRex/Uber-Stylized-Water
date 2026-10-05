@@ -28,32 +28,27 @@ public class PlanarReflectionVolume : MonoBehaviour
     [Min(0)] public float blendDistance = 2f;
     public int priority = 0;
 
-    [HideInInspector]
-    public List<Material> targetMaterials = new List<Material>();
-
-    private readonly int _planarReflectionBlendId = Shader.PropertyToID("_PlannerReflectionBlend");
-
     void OnEnable()
     {
-        UpdateTargetMaterials();
+        MigrateLegacyTarget();
         PlanarReflectionManager.RegisterVolume(this);
     }
 
     void OnDisable()
     {
         PlanarReflectionManager.UnregisterVolume(this);
-        ResetMaterials();
+        PlanarReflectionManager.ResetBlend(this);
     }
 
     void OnDestroy()
     {
         PlanarReflectionManager.UnregisterVolume(this);
-        ResetMaterials();
+        PlanarReflectionManager.ResetBlend(this);
     }
 
     void OnValidate()
     {
-        UpdateTargetMaterials();
+        MigrateLegacyTarget();
         if (isGlobal)
         {
             #if UNITY_EDITOR
@@ -97,13 +92,13 @@ public class PlanarReflectionVolume : MonoBehaviour
         return null;
     }
 
-    public void UpdateTargetMaterials()
+    // Moves the obsolete single reflectionTarget into the reflectionTargets list.
+    public void MigrateLegacyTarget()
     {
-        targetMaterials.Clear();
-
         #pragma warning disable CS0618
         if (reflectionTarget != null)
         {
+            if (reflectionTargets == null) reflectionTargets = new List<GameObject>();
             if (!reflectionTargets.Contains(reflectionTarget))
             {
                 reflectionTargets.Add(reflectionTarget);
@@ -111,32 +106,19 @@ public class PlanarReflectionVolume : MonoBehaviour
             reflectionTarget = null;
         }
         #pragma warning restore CS0618
-
-        if (reflectionTargets != null)
-        {
-            foreach (var target in reflectionTargets)
-            {
-                if (target != null && target.TryGetComponent<Renderer>(out var renderer))
-                {
-                    if (renderer.sharedMaterial != null && !targetMaterials.Contains(renderer.sharedMaterial))
-                    {
-                        targetMaterials.Add(renderer.sharedMaterial);
-                    }
-                }
-            }
-        }
     }
 
-    public void ResetMaterials()
+    // Fills results with the unique renderers of the reflection targets (clears it first).
+    public void GetTargetRenderers(List<Renderer> results)
     {
-        if (targetMaterials != null)
+        results.Clear();
+        if (reflectionTargets == null) return;
+
+        foreach (var target in reflectionTargets)
         {
-            foreach (var mat in targetMaterials)
+            if (target != null && target.TryGetComponent<Renderer>(out var renderer) && !results.Contains(renderer))
             {
-                if (mat != null)
-                {
-                    mat.SetFloat(_planarReflectionBlendId, 1f);
-                }
+                results.Add(renderer);
             }
         }
     }
@@ -189,20 +171,10 @@ public class PlanarReflectionVolume : MonoBehaviour
 
     private void OnDrawGizmos()
     {
+        // Global volumes have no bounds to draw
         if (isGlobal) return;
 
-        if (!Application.isPlaying)
-        {
-            #if UNITY_EDITOR
-            UnityEditor.EditorApplication.QueuePlayerLoopUpdate();
-            UnityEditor.SceneView.RepaintAll();
-            #endif
-        }
-
-        // Draw inner volume
-        Gizmos.color = new Color(0, 1, 1, 0.0f);
         Gizmos.matrix = transform.localToWorldMatrix;
-        Gizmos.DrawCube(Vector3.zero, volumeSize);
 
         // Draw inner volume wireframe
         Gizmos.color = new Color(0, 1, 1, 0.8f);
