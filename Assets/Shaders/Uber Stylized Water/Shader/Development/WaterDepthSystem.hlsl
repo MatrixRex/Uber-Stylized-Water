@@ -19,7 +19,16 @@
 void ReconstructGroundWS_float(float2 ScreenUV, float RawDepth,
                                out float3 GroundWorldPos, out float IsValid)
 {
-    GroundWorldPos = ComputeWorldSpacePosition(ScreenUV, RawDepth, UNITY_MATRIX_I_VP);
+    // The depth texture holds device depth in the platform's own convention, which the
+    // inverse view-projection already matches, so reversed-Z needs no handling. Without
+    // reversed Z (OpenGL/GLES/WebGL) clip-space depth is [-1,1] while the texture is
+    // [0,1], so remap it first. IsValid below compares the unmodified raw value.
+    #if UNITY_REVERSED_Z
+        float deviceDepth = RawDepth;
+    #else
+        float deviceDepth = lerp(UNITY_NEAR_CLIP_VALUE, 1.0, RawDepth);
+    #endif
+    GroundWorldPos = ComputeWorldSpacePosition(ScreenUV, deviceDepth, UNITY_MATRIX_I_VP);
     IsValid = (RawDepth == UNITY_RAW_FAR_CLIP_VALUE) ? 0.0 : 1.0;
 }
 

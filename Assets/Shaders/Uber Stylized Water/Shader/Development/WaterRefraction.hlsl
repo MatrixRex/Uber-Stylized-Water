@@ -51,7 +51,13 @@ void RefractionClampUV_float(float2 OffsetUV, float2 BaseUV,
                              float RawDepthAtOffset, float3 SurfaceWorldPos,
                              out float2 RefractedUV)
 {
-    float3 sceneWS  = ComputeWorldSpacePosition(OffsetUV, RawDepthAtOffset, UNITY_MATRIX_I_VP);
+    // Remap [0,1] depth to clip-space depth where reversed Z isn't used (OpenGL/GLES/WebGL).
+    #if UNITY_REVERSED_Z
+        float deviceDepth = RawDepthAtOffset;
+    #else
+        float deviceDepth = lerp(UNITY_NEAR_CLIP_VALUE, 1.0, RawDepthAtOffset);
+    #endif
+    float3 sceneWS  = ComputeWorldSpacePosition(OffsetUV, deviceDepth, UNITY_MATRIX_I_VP);
     float  sceneEye = -mul(UNITY_MATRIX_V, float4(sceneWS,        1.0)).z;
     float  surfEye  = -mul(UNITY_MATRIX_V, float4(SurfaceWorldPos,1.0)).z;
 
