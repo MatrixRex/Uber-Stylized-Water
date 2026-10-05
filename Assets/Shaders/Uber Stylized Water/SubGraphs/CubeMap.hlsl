@@ -41,7 +41,10 @@ void GetCubemap_float(float3 ViewDirWS, float3 PositionWS, float3 NormalWS, floa
     float3 N = normalize(NormalWS);
 
     half3 reflectionVector = reflect(-V, N);
-    Cubemap = GlossyEnvironmentReflection(reflectionVector, PositionWS, Roughness, 1.0, float2(0,0));
+    // Forward+ picks reflection probes per screen tile, so it needs this pixel's real screen UV
+    // (0-1, top-left origin on D3D-style platforms), not a constant.
+    float2 normalizedScreenUV = ComputeNormalizedDeviceCoordinates(PositionWS, UNITY_MATRIX_VP);
+    Cubemap = GlossyEnvironmentReflection(reflectionVector, PositionWS, Roughness, 1.0, normalizedScreenUV);
 
     #endif
 }

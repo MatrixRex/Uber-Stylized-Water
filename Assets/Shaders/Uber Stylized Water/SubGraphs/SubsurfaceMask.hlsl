@@ -32,12 +32,17 @@ void SubsurfaceMask_float(
     // 2. Distorted Back-Light Vector
     // We distort the light vector by the normal to simulate light wrapping around the wave volume.
     // H represents the "perfect" direction for SSS.
-    float3 H = normalize(-L + N * NormalDistortion);
+    // The sum cancels to zero when the sun is overhead, the water is flat and NormalDistortion = 1,
+    // so guard the normalize and fall back to the normal.
+    float3 Hraw = -L + N * NormalDistortion;
+    float HlenSq = dot(Hraw, Hraw);
+    float3 H = (HlenSq > 1e-8) ? Hraw * rsqrt(HlenSq) : N;
 
     // 3. View-Dependent Scattering (The "Core" SSS)
     // Measures how much we are looking "through" the wave towards the light.
+    // The floor keeps pow() away from pow(0, 0), which is undefined (NaN) on some GPUs.
     float VdotH = saturate(dot(V, H));
-    float scattering = pow(VdotH, Power);
+    float scattering = pow(max(VdotH, 1e-5), Power);
 
     // 4. Height Masking
     // Restricts SSS to the upper parts of the waves (crests).
@@ -59,6 +64,28 @@ void SubsurfaceMask_float(
     float mask = scattering * Scale * heightMask * ShadowAttenuation;
 
     Mask = mask;
+}
+
+// Half precision overload for Shader Graph. Does the work in float so the small epsilons
+// above survive, and narrows only the output.
+void SubsurfaceMask_half(
+    half3 WorldNormal,
+    half3 ViewDirection,
+    half3 LightDirection,
+    half  NormalDistortion,
+    half  Power,
+    half  Scale,
+    half  WaveHeight,
+    half  HeightMaskStrength,
+    half  HeightMaskOffset,
+    half  ShadowAttenuation,
+    out half Mask
+)
+{
+    float mask;
+    SubsurfaceMask_float(WorldNormal, ViewDirection, LightDirection, NormalDistortion, Power, Scale,
+                         WaveHeight, HeightMaskStrength, HeightMaskOffset, ShadowAttenuation, mask);
+    Mask = (half)mask;
 }
 
 #endif

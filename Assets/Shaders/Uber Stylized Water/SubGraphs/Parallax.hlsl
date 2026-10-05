@@ -40,7 +40,9 @@ void TangentSpaceParallax_float(
     out float2 ParallaxUV)
 {
     float3 viewDir = normalize(TangentViewDir);
-    float2 parallaxOffset = (viewDir.xy / max(viewDir.z, 0.0001)) * Height;
+    // Floor on viewDir.z caps the offset at grazing angles (about 6 deg above the surface),
+    // where xy/z would otherwise grow without bound and smear the UVs.
+    float2 parallaxOffset = (viewDir.xy / max(viewDir.z, 0.1)) * Height;
     ParallaxUV = UV - parallaxOffset;
 }
 
@@ -51,6 +53,6 @@ void TangentSpaceParallax_half(
     out half2 ParallaxUV)
 {
     half3 viewDir = normalize(TangentViewDir);
-    half2 parallaxOffset = (viewDir.xy / max(viewDir.z, 0.0001)) * Height;
+    half2 parallaxOffset = (viewDir.xy / max(viewDir.z, 0.1h)) * Height;
     ParallaxUV = UV - parallaxOffset;
 }
