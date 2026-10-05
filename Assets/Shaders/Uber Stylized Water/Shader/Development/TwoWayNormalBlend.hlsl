@@ -31,31 +31,37 @@ void TwoWayNormalBlend_float(
     float distMask = saturate(DistanceMask);
 
     // 2. Micro Normals (Sampled when near/mid distance, distMask < 0.99)
+    // UVs and their screen-space derivatives are computed outside the per-pixel branch, so
+    // every pixel in a 2x2 quad has valid gradients and the _GRAD samples below pick the
+    // right mip even where the branch diverges.
+    float2 tile1 = NormalTile * 0.5;
+    float2 tile2 = NormalTile * 0.87;
+    float2 uv1, uv2;
+
+    if (UseMeshUV)
+    {
+        float2 speed1 = float2( 0.35, 0.9) * NormalPan;
+        float2 speed2 = float2(-0.40, 0.7) * NormalPan;
+        uv1 = baseUV *  tile1                       + speed1 * 0.1 * Time;
+        uv2 = baseUV * (tile2 * float2(-1.0, 1.0))  + speed2 * 0.1 * Time;
+    }
+    else
+    {
+        const float2x2 rot2 = float2x2(0.5, -0.866, 0.866, 0.5);
+        float2 speed1 = float2(-0.5, -0.35) * NormalPan;
+        float2 speed2 = -mul(rot2, speed1) * (tile2 / tile1);
+        uv1 =           baseUV  * tile1 + speed1 * 0.1 * Time;
+        uv2 = mul(rot2, baseUV) * tile2 + speed2 * 0.1 * Time;
+    }
+
+    float2 uv1dx = ddx(uv1), uv1dy = ddy(uv1);
+    float2 uv2dx = ddx(uv2), uv2dy = ddy(uv2);
+
     float3 microNormal = float3(0.0, 0.0, 1.0);
     if (distMask < 0.99)
     {
-        float2 tile1 = NormalTile * 0.5;
-        float2 tile2 = NormalTile * 0.87;
-        float2 uv1, uv2;
-
-        if (UseMeshUV)
-        {
-            float2 speed1 = float2( 0.35, 0.9) * NormalPan;
-            float2 speed2 = float2(-0.40, 0.7) * NormalPan;
-            uv1 = baseUV *  tile1                       + speed1 * 0.1 * Time;
-            uv2 = baseUV * (tile2 * float2(-1.0, 1.0))  + speed2 * 0.1 * Time;
-        }
-        else
-        {
-            const float2x2 rot2 = float2x2(0.5, -0.866, 0.866, 0.5);
-            float2 speed1 = float2(-0.5, -0.35) * NormalPan;
-            float2 speed2 = -mul(rot2, speed1) * (tile2 / tile1);
-            uv1 =           baseUV  * tile1 + speed1 * 0.1 * Time;
-            uv2 = mul(rot2, baseUV) * tile2 + speed2 * 0.1 * Time;
-        }
-
-        float3 n1 = UnpackNormal(SAMPLE_TEXTURE2D(NormalMap.tex, sampler_NormalMap.samplerstate, uv1));
-        float3 n2 = UnpackNormal(SAMPLE_TEXTURE2D(NormalMap.tex, sampler_NormalMap.samplerstate, uv2));
+        float3 n1 = UnpackNormal(SAMPLE_TEXTURE2D_GRAD(NormalMap.tex, sampler_NormalMap.samplerstate, uv1, uv1dx, uv1dy));
+        float3 n2 = UnpackNormal(SAMPLE_TEXTURE2D_GRAD(NormalMap.tex, sampler_NormalMap.samplerstate, uv2, uv2dx, uv2dy));
 
         float3 finalN1 = n1;
         float3 finalN2 = n2;
@@ -81,31 +87,34 @@ void TwoWayNormalBlend_float(
     }
 
     // 3. Macro Normals (Sampled when macro is enabled or distance mask > 0.01)
+    float2 macroTile1 = MacroTile * 0.3;
+    float2 macroTile2 = MacroTile * 0.55;
+    float2 macroUV1, macroUV2;
+
+    if (UseMeshUV)
+    {
+        float2 speed1 = float2( 0.20, 0.6) * MacroPan;
+        float2 speed2 = float2(-0.25, 0.5) * MacroPan;
+        macroUV1 = baseUV *  macroTile1                      + speed1 * 0.1 * Time;
+        macroUV2 = baseUV * (macroTile2 * float2(-1.0, 1.0)) + speed2 * 0.1 * Time;
+    }
+    else
+    {
+        const float2x2 rot2 = float2x2(0.5, -0.866, 0.866, 0.5);
+        float2 speed1 = float2(-0.3, -0.2) * MacroPan;
+        float2 speed2 = -mul(rot2, speed1) * (macroTile2 / macroTile1);
+        macroUV1 =           baseUV  * macroTile1 + speed1 * 0.1 * Time;
+        macroUV2 = mul(rot2, baseUV) * macroTile2 + speed2 * 0.1 * Time;
+    }
+
+    float2 macroUV1dx = ddx(macroUV1), macroUV1dy = ddy(macroUV1);
+    float2 macroUV2dx = ddx(macroUV2), macroUV2dy = ddy(macroUV2);
+
     float3 macroNormal = float3(0.0, 0.0, 1.0);
     if (distMask > 0.01 || MacroStrength > 0.001)
     {
-        float2 macroTile1 = MacroTile * 0.3;
-        float2 macroTile2 = MacroTile * 0.55;
-        float2 macroUV1, macroUV2;
-
-        if (UseMeshUV)
-        {
-            float2 speed1 = float2( 0.20, 0.6) * MacroPan;
-            float2 speed2 = float2(-0.25, 0.5) * MacroPan;
-            macroUV1 = baseUV *  macroTile1                      + speed1 * 0.1 * Time;
-            macroUV2 = baseUV * (macroTile2 * float2(-1.0, 1.0)) + speed2 * 0.1 * Time;
-        }
-        else
-        {
-            const float2x2 rot2 = float2x2(0.5, -0.866, 0.866, 0.5);
-            float2 speed1 = float2(-0.3, -0.2) * MacroPan;
-            float2 speed2 = -mul(rot2, speed1) * (macroTile2 / macroTile1);
-            macroUV1 =           baseUV  * macroTile1 + speed1 * 0.1 * Time;
-            macroUV2 = mul(rot2, baseUV) * macroTile2 + speed2 * 0.1 * Time;
-        }
-
-        float3 mn1 = UnpackNormal(SAMPLE_TEXTURE2D(MacroNormalMap.tex, sampler_MacroNormalMap.samplerstate, macroUV1));
-        float3 mn2 = UnpackNormal(SAMPLE_TEXTURE2D(MacroNormalMap.tex, sampler_MacroNormalMap.samplerstate, macroUV2));
+        float3 mn1 = UnpackNormal(SAMPLE_TEXTURE2D_GRAD(MacroNormalMap.tex, sampler_MacroNormalMap.samplerstate, macroUV1, macroUV1dx, macroUV1dy));
+        float3 mn2 = UnpackNormal(SAMPLE_TEXTURE2D_GRAD(MacroNormalMap.tex, sampler_MacroNormalMap.samplerstate, macroUV2, macroUV2dx, macroUV2dy));
 
         float3 finalMN1 = mn1;
         float3 finalMN2 = mn2;
@@ -159,7 +168,7 @@ void TwoWayNormalBlend_float(
     float NormalPan,
     float NormalTile,
     float NormalStrength,
-    float DistancelStrength,
+    float DistanceStrength,
     float DistanceMask,
     out float3 UnscaledNormal,
     out float3 Normal
@@ -183,7 +192,7 @@ void TwoWayNormalBlend_float(
         NormalTile * 0.25, // Default macro tile scale
         NormalPan * 0.5,   // Default macro pan speed
         NormalStrength * 0.5, // Default macro strength
-        DistancelStrength,
+        DistanceStrength,
         DistanceMask,
         UnscaledNormal,
         Normal
@@ -259,7 +268,7 @@ void TwoWayNormalBlend_half(
     half NormalPan,
     half NormalTile,
     half NormalStrength,
-    half DistancelStrength,
+    half DistanceStrength,
     half DistanceMask,
     out half3 UnscaledNormal,
     out half3 Normal
@@ -281,7 +290,7 @@ void TwoWayNormalBlend_half(
         float(NormalPan),
         float(NormalTile),
         float(NormalStrength),
-        float(DistancelStrength),
+        float(DistanceStrength),
         float(DistanceMask),
         unscaledNormalFloat,
         normalFloat
