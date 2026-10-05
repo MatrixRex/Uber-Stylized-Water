@@ -38,7 +38,7 @@ void ReconstructGroundWS_half(float2 ScreenUV, float RawDepth,
     ReconstructGroundWS_float(ScreenUV, RawDepth, GroundWorldPos, IsValid);
 }
 // ---------------------------------------------------------------------
-// 3. Map a ground XZ back to the MESH UV of the surface point above it,
+// 2. Map a ground XZ back to the MESH UV of the surface point above it,
 //    so mesh-UV foam (basin water) and its projected shadow stay in sync.
 //    Straight overhead: LightDirWS = (0,-1,0), Depth ignored.
 //    Angled sun: pass the real (downward) light dir to skew the caster.
@@ -68,9 +68,11 @@ void GroundToMeshUV_float(float2 GroundXZ, float2 SurfaceWorldXZ, float2 Surface
     ProjectedUV = SurfaceUV + dUVx * screenDelta.x + dUVy * screenDelta.y;
 }
 
-// Both depths from the same two world points (call after reconstruction).
-//   VerticalDepth : camera-independent  -> edge / intersection foam
-//   ViewDepth     : ray path length     -> color absorption blend
+// ---------------------------------------------------------------------
+// 3. Both depths from the same two world points (call after reconstruction).
+//    VerticalDepth : camera-independent  -> edge / intersection foam
+//    ViewDepth     : ray path length     -> color absorption blend
+// ---------------------------------------------------------------------
 void WaterDepths_float(float3 SurfaceWorldPos, float3 GroundWorldPos,
                        out float VerticalDepth, out float ViewDepth)
 {
@@ -79,8 +81,12 @@ void WaterDepths_float(float3 SurfaceWorldPos, float3 GroundWorldPos,
     // Reconstruct world-space normal of the water surface using screen-space derivatives
     float3 dX = ddx(SurfaceWorldPos);
     float3 dY = ddy(SurfaceWorldPos);
-    float3 normalWS = normalize(cross(dX, dY));
-    normalWS *= sign(normalWS.y);
+    // Degenerate quads (zero-area derivatives) would make normalize() return NaN, so fall
+    // back to a flat, upward normal. Flip to face up with an explicit test: sign(0) is 0.
+    float3 crossXY = cross(dX, dY);
+    float  lenSq   = dot(crossXY, crossXY);
+    float3 normalWS = (lenSq > 1e-12) ? crossXY * rsqrt(lenSq) : float3(0, 1, 0);
+    normalWS *= (normalWS.y >= 0.0) ? 1.0 : -1.0;
     
     // Project ground position vertically to the sloped water surface plane
     float denom = max(abs(normalWS.y), 0.0001);
