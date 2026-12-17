@@ -26,10 +26,8 @@ Material:
   m_ModifiedSerializedProperties: 0
   m_ValidKeywords:
   - _ENABLECAUSTICS
-  - _ENABLEREFRACTION
-  - _ENABLEWAVE
   - _ENABLE_FOAMSHADOW
-  - _REFLECTIONTYPE_SSR
+  - _REFLECTIONTYPE_PLANNER
   m_InvalidKeywords:
   - _ENABLENORMAL
   - _ENABLE_UNDERWATERLAYER
@@ -248,11 +246,11 @@ Material:
     - _ENABLEINTERSECTION: 1
     - _ENABLENORMAL: 1
     - _ENABLEPLANERREFLECTION: 0
-    - _ENABLEREFRACTION: 1
+    - _ENABLEREFRACTION: 0
     - _ENABLESHORELINE: 0
     - _ENABLESURFACEFOAM: 1
     - _ENABLEUNDERWATERLAYER: 1
-    - _ENABLEWAVE: 1
+    - _ENABLEWAVE: 0
     - _ENABLE_FOAMSHADOW: 1
     - _ENABLE_UNDERWATERLAYER: 1
     - _ENVIRONMENTREFLECTIONS_OFF: 1
@@ -324,11 +322,11 @@ Material:
     - _NormalStrength: 0.2
     - _NormalTile: 4
     - _Normal_DistanceStrength: 0.2
-    - _Normal_Pan: 3
-    - _Normal_Pan_Macro: 3.5
+    - _Normal_Pan: 1
+    - _Normal_Pan_Macro: 1
     - _Normal_Scale: 15
     - _Normal_Scale_Macro: 2
-    - _Normal_Strength: 1
+    - _Normal_Strength: 0.3
     - _Normal_Strength_Macro: 0.2
     - _Normal_Tile: 5
     - _OrthoSunToogle: 1
@@ -342,7 +340,7 @@ Material:
     - _ParalaxDepth: 30
     - _QueueControl: 0
     - _QueueOffset: -4
-    - _REFLECTIONTYPE: 1
+    - _REFLECTIONTYPE: 2
     - _ReceiveShadows: 1
     - _ReflectionDistortion: 0.07
     - _ReflectionFresnel: 2.24
@@ -458,9 +456,9 @@ Material:
     - _WaveSpeed2nd: 0.2
     - _Wave_Detail: 1
     - _Wave_Direction: 0
-    - _Wave_Length: 0.43
+    - _Wave_Length: 2.13
     - _Wave_Speed: 0
-    - _Wave_Steep: 4.64
+    - _Wave_Steep: 0.65
     - _WorkflowMode: 1
     - _WorldSpaceDepth: 1
     - _ZTest: 4
@@ -527,11 +525,11 @@ Material:
     - _ShoreLineMaskTile: {r: 3, g: 3, b: 0, a: 0}
     - _Specular_Color: {r: 131.72768, g: 131.72768, b: 131.72768, a: 1}
     - _SurfFoam_Color: {r: 1, g: 1, b: 1, a: 0.40392157}
-    - _SurfFoam_Pan: {r: 0, g: -1, b: 0, a: 0}
+    - _SurfFoam_Pan: {r: 0, g: 0.5, b: 0, a: 0}
     - _SurfFoam_Tile: {r: 1, g: 0.7, b: 0, a: 0}
     - _Surface: {r: 1, g: 1, b: 1, a: 1}
     - _SurfaceDistortionSpeed: {r: 0.1, g: 0.02, b: 0, a: 0}
-    - _SurfaceDistortion_Pan: {r: 0, g: -5, b: 0, a: 0}
+    - _SurfaceDistortion_Pan: {r: 0, g: -1, b: 0, a: 0}
     - _SurfaceDistortion_Speed: {r: 0.53, g: 0.3, b: 0, a: 0}
     - _SurfaceFoamColor: {r: 1, g: 1, b: 1, a: 1}
     - _SurfaceFoamDistortionSpeed: {r: 0.1, g: 0.1, b: 0, a: 0}
